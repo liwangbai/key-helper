@@ -49,6 +49,125 @@ MODIFIER_KEYS = {
 }
 
 
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_SCANCODE = 0x0008
+INPUT_KEYBOARD = 1
+MAPVK_VK_TO_VSC_EX = 4
+
+
+class ScanKeySender:
+    """Windows 扫描码模式按键发送器。
+
+    pynput 默认的 SendInput 只发送虚拟键（wVk，flags=0）；不少游戏用
+    DirectInput / Raw Input 读键盘，只认硬件扫描码，导致按键在游戏内无效。
+    这里改为发送 KEYEVENTF_SCANCODE 的扫描码事件（经典 DirectInput 兼容方案）。
+    """
+
+    def __init__(self):
+        from ctypes import wintypes
+
+        ulong_ptr = ctypes.c_size_t
+
+        class KEYBDINPUT(ctypes.Structure):
+            _fields_ = [
+                ("wVk", wintypes.WORD),
+                ("wScan", wintypes.WORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ulong_ptr),
+            ]
+
+        class MOUSEINPUT(ctypes.Structure):
+            _fields_ = [
+                ("dx", wintypes.LONG),
+                ("dy", wintypes.LONG),
+                ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ulong_ptr),
+            ]
+
+        class HARDWAREINPUT(ctypes.Structure):
+            _fields_ = [
+                ("uMsg", wintypes.DWORD),
+                ("wParamL", wintypes.WORD),
+                ("wParamH", wintypes.WORD),
+            ]
+
+        class _INPUTUNION(ctypes.Union):
+            _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+        class INPUT(ctypes.Structure):
+            _anonymous_ = ("u",)
+            _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+        self._KEYBDINPUT = KEYBDINPUT
+        self._INPUT = INPUT
+        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._user32.SendInput.argtypes = [
+            wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+        self._user32.SendInput.restype = wintypes.UINT
+        self._user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+        self._user32.MapVirtualKeyW.restype = wintypes.UINT
+        self._user32.VkKeyScanW.argtypes = [wintypes.WCHAR]
+        self._user32.VkKeyScanW.restype = ctypes.c_short
+
+    def _vk_scan_flags(self, key):
+        """返回 (扫描码, 基础 flags)。key 为单字符 str 或 pynput Key 枚举。"""
+        ext = False
+        if isinstance(key, str):
+            res = self._user32.VkKeyScanW(key)
+            if res == -1:
+                raise ValueError(f"无法在键盘布局中找到按键: {key}")
+            vk = res & 0xFF
+        else:
+            kc = key.value  # pynput KeyCode
+            vk = kc.vk or 0
+            ext = bool(getattr(kc, "_flags", 0) & KEYEVENTF_EXTENDEDKEY)
+            if not vk:
+                char = getattr(kc, "char", None)
+                if not char:
+                    raise ValueError(f"无法解析按键: {key}")
+                res = self._user32.VkKeyScanW(char)
+                if res == -1:
+                    raise ValueError(f"无法在键盘布局中找到按键: {char}")
+                vk = res & 0xFF
+        vsc = self._user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)
+        if isinstance(vsc, int) and (vsc >> 8) in (0xE0, 0xE1):
+            ext = True
+        scan = vsc & 0xFF
+        flags = KEYEVENTF_SCANCODE | (KEYEVENTF_EXTENDEDKEY if ext else 0)
+        return scan, flags
+
+    def _send(self, key, up):
+        scan, flags = self._vk_scan_flags(key)
+        if up:
+            flags |= KEYEVENTF_KEYUP
+        inp = self._INPUT(type=INPUT_KEYBOARD,
+                          ki=self._KEYBDINPUT(wVk=0, wScan=scan, dwFlags=flags,
+                                              time=0, dwExtraInfo=0))
+        sent = self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
+        if sent != 1:
+            raise OSError(f"SendInput 失败（错误码 {ctypes.get_last_error()}）")
+
+    def press(self, key):
+        self._send(key, up=False)
+
+    def release(self, key):
+        self._send(key, up=True)
+
+
+def _create_key_sender():
+    """Windows 上优先使用扫描码发送器；其它平台/初始化失败返回 None（回退 pynput）。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        return ScanKeySender()
+    except Exception:
+        return None
+
+
 @dataclass
 class ClickConfig:
     mode: str            # 'mouse' | 'keyboard'
@@ -87,6 +206,7 @@ class AutoClicker:
 
         self.mouse_ctl = mouse.Controller()
         self.key_ctl = keyboard.Controller()
+        self.key_sender = _create_key_sender()  # Windows: 扫描码发送（兼容 DirectInput 游戏）
 
         self._config_widgets = []
 
@@ -388,12 +508,13 @@ class AutoClicker:
             self.mouse_ctl.click(cfg.mouse_btn, 1)
         else:
             key = self._resolve_key(cfg.key)
-            self.key_ctl.press(key)
+            sender = self.key_sender if self.key_sender is not None else self.key_ctl
+            sender.press(key)
             try:
                 if cfg.hold_s > 0:
                     self._interruptible_sleep(cfg.hold_s, self.stop_event)
             finally:
-                self.key_ctl.release(key)
+                sender.release(key)
 
     @staticmethod
     def _interruptible_sleep(interval_s, stop_event, poll=POLL_SLEEP_S):

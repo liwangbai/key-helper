@@ -11,11 +11,11 @@
 
 ## 下载 exe
 
-本仓库不直接存放 exe。把代码推到 GitHub 后，GitHub Actions 会自动在 Windows 环境打包：
+**直接下载（推荐）**：打开 <https://github.com/liwangbai/key-helper/releases>，点最新版本里的 `AutoClicker.exe` 即可下载，无需解压、无需登录。
 
-1. 在 GitHub 新建仓库，把本目录内容推上去
-2. 打开仓库的 **Actions** 页，若没自动运行，点 **Run workflow**
-3. 等 **Build AutoClicker (Windows)** 完成后，进入该次运行，在底部 **Artifacts** 里下载 `AutoClicker-Windows`，解压得到 `AutoClicker.exe`
+更新版本：维护者推送 `v*` 形式的 tag（如 `git tag v1.0.1 && git push origin v1.0.1`），Actions 会自动打包并在 Releases 里发布新的 exe。
+
+也可以从 Actions 的构建产物里拿：Actions 页 → 对应一次运行 → 页面底部 **Artifacts** → 下载 `AutoClicker-Windows` → 解压得到 `AutoClicker.exe`（需登录 GitHub）。
 
 ## 使用说明
 

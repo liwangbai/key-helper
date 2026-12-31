@@ -58,6 +58,7 @@ class ClickConfig:
     key: str             # 仅键盘模式
     interval_s: float
     mouse_btn: object = mouse.Button.left
+    hold_s: float = 0.0  # 仅键盘模式：按下后保持多久再抬起（秒）
 
 
 def enable_dpi_awareness():
@@ -162,6 +163,13 @@ class AutoClicker:
         self.key_cb.grid(row=0, column=1, padx=4)
         self._add_config(self.key_cb, "normal")
 
+        # 按住时长：游戏每帧轮询键盘状态，按下后需保持一小段时间才不会被漏掉
+        ttk.Label(self.keyboard_frame, text="按住时长(毫秒):").grid(row=1, column=0, pady=(6, 0))
+        self.hold_var = tk.StringVar(value="30")
+        self.entry_hold = ttk.Entry(self.keyboard_frame, textvariable=self.hold_var, width=8)
+        self.entry_hold.grid(row=1, column=1, padx=4, pady=(6, 0), sticky="w")
+        self._add_config(self.entry_hold)
+
         # —— 间隔 ——
         interval_frame = ttk.Frame(frame)
         interval_frame.grid(row=2, column=0, sticky="ew", pady=4)
@@ -194,7 +202,7 @@ class AutoClicker:
         self.status_label = ttk.Label(ctrl_frame, textvariable=self.status_var, foreground="gray")
         self.status_label.grid(row=0, column=1, padx=10)
 
-        hint = ttk.Label(frame, text="提示：连点目标键请勿与全局热键相同；可在上方修改热键",
+        hint = ttk.Label(frame, text="提示：游戏内按键无效可调大「按住时长」；连点目标键请勿与全局热键相同",
                          foreground="gray")
         hint.grid(row=5, column=0, sticky="w", pady=(4, 0))
 
@@ -362,8 +370,11 @@ class AutoClicker:
     def _click_loop(self, cfg):
         try:
             while not self.stop_event.is_set():
+                t0 = time.perf_counter()
                 self._do_click(cfg)
-                if self._interruptible_sleep(cfg.interval_s, self.stop_event):
+                elapsed = time.perf_counter() - t0
+                remaining = cfg.interval_s - elapsed  # 按住时长计入间隔，保持真实周期≈interval
+                if remaining > 0 and self._interruptible_sleep(remaining, self.stop_event):
                     break
         except Exception as exc:
             self.ui_queue.put(("error", str(exc)))
@@ -376,7 +387,13 @@ class AutoClicker:
                 self.mouse_ctl.position = (cfg.x, cfg.y)
             self.mouse_ctl.click(cfg.mouse_btn, 1)
         else:
-            self.key_ctl.tap(self._resolve_key(cfg.key))
+            key = self._resolve_key(cfg.key)
+            self.key_ctl.press(key)
+            try:
+                if cfg.hold_s > 0:
+                    self._interruptible_sleep(cfg.hold_s, self.stop_event)
+            finally:
+                self.key_ctl.release(key)
 
     @staticmethod
     def _interruptible_sleep(interval_s, stop_event, poll=POLL_SLEEP_S):
@@ -456,8 +473,17 @@ class AutoClicker:
             except ValueError as exc:
                 messagebox.showerror("参数错误", str(exc))
                 return None
+            try:
+                hold_ms = float(self.hold_var.get())
+            except ValueError:
+                messagebox.showerror("参数错误", "按住时长必须是数字（毫秒）")
+                return None
+            if hold_ms < 0:
+                messagebox.showerror("参数错误", "按住时长不能为负数")
+                return None
             return ClickConfig(mode="keyboard", pos_mode="", x=0, y=0,
-                               key=key_name, interval_s=interval_s)
+                               key=key_name, interval_s=interval_s,
+                               hold_s=hold_ms / 1000.0)
 
     # ---------------- 退出 ----------------
     def _on_close(self):

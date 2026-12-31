@@ -22,7 +22,7 @@
 1. 双击 `AutoClicker.exe` 打开
 2. 选择「鼠标连点」或「按键连点」
    - 鼠标连点：选「跟随光标」或「固定坐标」（固定坐标可用「抓取当前位置」一键获取）
-   - 按键连点：在「按键」框选择或输入要连点的键（如 `space`、`a`、`f1`）
+   - 按键连点：在「按键」框选择或输入要连点的键（如 `space`、`a`、`f1`）；「按住时长」是每次按下保持多久再抬起（默认 30ms，游戏里按键没反应时可调大到 50~100ms）
 3. 设置「间隔时间(毫秒)」
 4. （可选）点「设置热键」→ 按一个键，自定义全局启停热键（默认 F6）
 5. 点「启动」，或直接按全局热键（默认 F6）启动/停止
@@ -32,6 +32,7 @@
 - **杀软报毒 / SmartScreen 拦截**：本程序用 PyInstaller 打包并模拟键鼠输入，被 Defender / SmartScreen 拦截属正常现象，请添加白名单或选择「仍要运行」。代码完全开源，可自行审查。
 - **想改热键**：直接在界面点「设置热键」，再按下你想要的键即可（默认 `F6`）。注意不要设为正在连点的那个键；`auto_clicker.py` 顶部的 `HOTKEY` 只是默认值。
 - **固定坐标不准**：程序已做 DPI 感知处理；若仍偏，请确认系统缩放为 100%，或改用「跟随光标」。
+- **在游戏里连点没反应**：程序启动时会自动请求管理员权限（UAC 弹窗请点「是」）；游戏若为独占全屏建议改窗口化/无边框；按键连点在游戏里失效多半是游戏每帧轮询键盘状态漏掉了瞬时按键，可把「按住时长」调到 50~100ms。部分带反作弊的网游会屏蔽一切模拟输入，属正常现象，请勿在禁止使用辅助的游戏中使用。
 - **间隔设 1ms 极快**：实际点击速度受目标程序刷新率限制，往往达不到；建议 10ms 以上。
 
 ## 本地手动打包（Windows）
@@ -40,7 +41,7 @@
 python -m pip install --upgrade pip
 pip install pyinstaller
 pip install -r requirements.txt
-pyinstaller --noconfirm --clean --onefile --windowed --name AutoClicker --collect-all pynput --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 --hidden-import pynput._util.win32 auto_clicker.py
+pyinstaller --noconfirm --clean --onefile --windowed --uac-admin --name AutoClicker --collect-all pynput --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 --hidden-import pynput._util.win32 auto_clicker.py
 ```
 
 生成的 exe 在 `dist/AutoClicker.exe`。

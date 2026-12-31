@@ -41,6 +41,8 @@
 5. 选「按键连点」→ 勾选 **「驱动级注入（游戏用）」**（检测到驱动时会自动勾选，驱动未安装时该项为灰色）→ 设置按键、间隔、按住时长 → 启动
 
 说明：
+- 安装成功的标志：安装器输出 `Interception successfully installed. You must reboot for this to take effect.`。若没有输出，请确认是在**管理员命令行**里带 `/install` 参数执行的（直接双击 exe 只会打印用法）；若弹出「可能未正确安装此程序」的兼容性提示，点「运行程序」继续。
+- 重启后可验证：管理员 cmd 运行 `sc query keyboard`，看到 `STATE : 4 RUNNING` 即驱动在运行；或直接打开 `AutoClicker.exe`，看「驱动级注入（游戏用）」是否可用/已勾选。
 - 驱动未安装/未重启时，勾选框为灰色不可用；普通桌面软件不需要勾选驱动级注入。
 - 开启 Windows「内核隔离 / 内存完整性（HVCI）」或 Secure Boot 可能拒绝加载驱动，需要临时关闭后再装（重启生效）。
 - 卸载驱动：管理员运行 `install-interception.exe /uninstall` 后重启。

@@ -124,7 +124,7 @@ class ScanKeySender:
         else:
             kc = key.value  # pynput KeyCode
             vk = kc.vk or 0
-            ext = bool(getattr(kc, "_flags", 0) & KEYEVENTF_EXTENDEDKEY)
+            ext = bool((getattr(kc, "_flags", 0) or 0) & KEYEVENTF_EXTENDEDKEY)
             if not vk:
                 char = getattr(kc, "char", None)
                 if not char:

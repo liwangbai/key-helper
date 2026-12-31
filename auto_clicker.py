@@ -1,0 +1,499 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""连点器 AutoClicker
+
+鼠标连点 / 按键连点小工具，可设置两次连点之间的间隔（毫秒）。
+
+- 全局热键 F6 随时启动/停止（避免鼠标被连点时无法用鼠标点按钮）
+- 鼠标连点：跟随光标，或点击固定坐标
+- 按键连点：对指定按键做「按下-抬起」的反复连点（非长按）
+"""
+
+import ctypes
+import queue
+import sys
+import threading
+import time
+from dataclasses import dataclass
+
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+from pynput import mouse, keyboard
+
+HOTKEY = "<f6>"            # 全局启停热键
+UI_QUEUE_POLL_MS = 50      # 主线程轮询队列间隔（毫秒）
+POLL_SLEEP_S = 0.0005      # 延时分片精度（秒）
+
+# 预设按键（下拉框可选，也可手动输入任意键名）
+KEY_PRESETS = [
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j",
+    "space", "enter", "tab", "esc",
+    "f1", "f2", "f3", "f4", "f5", "f7", "f8", "f9", "f10", "f11", "f12",
+    "up", "down", "left", "right", "shift", "ctrl", "alt",
+    "backspace", "delete", "home", "end", "page_up", "page_down",
+]
+
+MOUSE_BUTTONS = {
+    "左键": mouse.Button.left,
+    "右键": mouse.Button.right,
+    "中键": mouse.Button.middle,
+}
+
+# 不能单独作为全局热键的修饰键
+MODIFIER_KEYS = {
+    "ctrl", "ctrl_l", "ctrl_r",
+    "alt", "alt_l", "alt_r",
+    "shift", "shift_l", "shift_r",
+    "cmd", "cmd_l", "cmd_r",
+}
+
+
+@dataclass
+class ClickConfig:
+    mode: str            # 'mouse' | 'keyboard'
+    pos_mode: str        # 'follow' | 'fixed'（仅鼠标模式）
+    x: int
+    y: int
+    key: str             # 仅键盘模式
+    interval_s: float
+    mouse_btn: object = mouse.Button.left
+
+
+def enable_dpi_awareness():
+    """声明进程 DPI 感知，保证固定坐标在高缩放屏上准确（仅 Windows）。"""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+class AutoClicker:
+    def __init__(self, root):
+        self.root = root
+        self.stop_event = threading.Event()
+        self.ui_queue = queue.Queue()
+        self.worker = None
+        self.running = False
+        self.hotkey = None
+        self.hotkey_str = HOTKEY          # 当前全局热键（可在界面修改）
+        self._capture_listener = None     # 设置热键时的临时捕获监听器
+
+        self.mouse_ctl = mouse.Controller()
+        self.key_ctl = keyboard.Controller()
+
+        self._config_widgets = []
+
+        self._build_ui()
+        self._start_hotkey_listener()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._drain_queue()
+
+    # ---------------- UI ----------------
+    def _build_ui(self):
+        self.root.title("连点器 AutoClicker")
+        self.root.resizable(False, False)
+
+        frame = ttk.Frame(self.root, padding=12)
+        frame.grid(row=0, column=0, sticky="nsew")
+
+        # —— 模式 ——
+        mode_frame = ttk.LabelFrame(frame, text="模式", padding=8)
+        mode_frame.grid(row=0, column=0, sticky="ew", pady=4)
+        self.mode_var = tk.StringVar(value="mouse")
+        rb_mouse = ttk.Radiobutton(mode_frame, text="鼠标连点", variable=self.mode_var,
+                                   value="mouse", command=self._on_mode_change)
+        rb_mouse.grid(row=0, column=0, padx=6)
+        rb_keyboard = ttk.Radiobutton(mode_frame, text="按键连点", variable=self.mode_var,
+                                      value="keyboard", command=self._on_mode_change)
+        rb_keyboard.grid(row=0, column=1, padx=6)
+        self._add_config(rb_mouse)
+        self._add_config(rb_keyboard)
+
+        # —— 鼠标设置 ——
+        self.mouse_frame = ttk.LabelFrame(frame, text="鼠标设置", padding=8)
+        self.mouse_frame.grid(row=1, column=0, sticky="ew", pady=4)
+        self.pos_mode_var = tk.StringVar(value="follow")
+        rb_follow = ttk.Radiobutton(self.mouse_frame, text="跟随光标", variable=self.pos_mode_var,
+                                    value="follow", command=self._on_pos_mode_change)
+        rb_follow.grid(row=0, column=0, padx=6)
+        rb_fixed = ttk.Radiobutton(self.mouse_frame, text="固定坐标", variable=self.pos_mode_var,
+                                   value="fixed", command=self._on_pos_mode_change)
+        rb_fixed.grid(row=0, column=1, padx=6)
+        self._add_config(rb_follow)
+        self._add_config(rb_fixed)
+
+        # 固定坐标输入行
+        self.pos_frame = ttk.Frame(self.mouse_frame)
+        ttk.Label(self.pos_frame, text="X:").grid(row=0, column=0)
+        self.entry_x = ttk.Entry(self.pos_frame, width=6)
+        self.entry_x.grid(row=0, column=1, padx=2)
+        ttk.Label(self.pos_frame, text="Y:").grid(row=0, column=2, padx=(8, 0))
+        self.entry_y = ttk.Entry(self.pos_frame, width=6)
+        self.entry_y.grid(row=0, column=3, padx=2)
+        self.grab_btn = ttk.Button(self.pos_frame, text="抓取当前位置(3秒)", command=self.grab_position)
+        self.grab_btn.grid(row=0, column=4, padx=8)
+        self._add_config(self.entry_x)
+        self._add_config(self.entry_y)
+        self._add_config(self.grab_btn)
+
+        # 鼠标键选择行
+        btn_row = ttk.Frame(self.mouse_frame)
+        btn_row.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(btn_row, text="点击键:").grid(row=0, column=0)
+        self.mouse_btn_var = tk.StringVar(value="左键")
+        self.mouse_btn = ttk.Combobox(btn_row, textvariable=self.mouse_btn_var,
+                                      values=list(MOUSE_BUTTONS.keys()), state="readonly", width=6)
+        self.mouse_btn.grid(row=0, column=1, padx=4)
+        self._add_config(self.mouse_btn, "readonly")
+
+        # —— 按键设置（与 mouse_frame 同处 row=1，按需显隐）——
+        self.keyboard_frame = ttk.LabelFrame(frame, text="按键设置", padding=8)
+        self.keyboard_frame.grid(row=1, column=0, sticky="ew", pady=4)
+        ttk.Label(self.keyboard_frame, text="按键:").grid(row=0, column=0)
+        self.key_var = tk.StringVar(value="space")
+        self.key_cb = ttk.Combobox(self.keyboard_frame, textvariable=self.key_var,
+                                   values=KEY_PRESETS, width=12)
+        self.key_cb.grid(row=0, column=1, padx=4)
+        self._add_config(self.key_cb, "normal")
+
+        # —— 间隔 ——
+        interval_frame = ttk.Frame(frame)
+        interval_frame.grid(row=2, column=0, sticky="ew", pady=4)
+        ttk.Label(interval_frame, text="间隔时间(毫秒):").grid(row=0, column=0)
+        self.interval_var = tk.StringVar(value="100")
+        self.entry_interval = ttk.Entry(interval_frame, textvariable=self.interval_var, width=8)
+        self.entry_interval.grid(row=0, column=1, padx=4)
+        self._add_config(self.entry_interval)
+
+        # —— 全局热键 ——
+        hotkey_frame = ttk.Frame(frame)
+        hotkey_frame.grid(row=3, column=0, sticky="ew", pady=4)
+        ttk.Label(hotkey_frame, text="全局热键:").grid(row=0, column=0)
+        self.hotkey_var = tk.StringVar(value=self._hotkey_display(self.hotkey_str))
+        self.hotkey_label = ttk.Label(hotkey_frame, textvariable=self.hotkey_var,
+                                      width=12, relief="sunken", anchor="center")
+        self.hotkey_label.grid(row=0, column=1, padx=4)
+        self.hotkey_btn = ttk.Button(hotkey_frame, text="设置热键", command=self.set_hotkey)
+        self.hotkey_btn.grid(row=0, column=2, padx=4)
+        self._add_config(self.hotkey_btn)
+
+        # —— 启停 ——
+        ctrl_frame = ttk.Frame(frame)
+        ctrl_frame.grid(row=4, column=0, sticky="ew", pady=4)
+        self.btn_start_stop = ttk.Button(ctrl_frame,
+                                         text=f"启动 ({self._hotkey_display(self.hotkey_str)})",
+                                         command=self.toggle)
+        self.btn_start_stop.grid(row=0, column=0)
+        self.status_var = tk.StringVar(value="已停止")
+        self.status_label = ttk.Label(ctrl_frame, textvariable=self.status_var, foreground="gray")
+        self.status_label.grid(row=0, column=1, padx=10)
+
+        hint = ttk.Label(frame, text="提示：连点目标键请勿与全局热键相同；可在上方修改热键",
+                         foreground="gray")
+        hint.grid(row=5, column=0, sticky="w", pady=(4, 0))
+
+        self._on_mode_change()
+
+    def _add_config(self, widget, normal_state="normal"):
+        self._config_widgets.append((widget, normal_state))
+
+    def _set_config_enabled(self, enabled):
+        for widget, normal_state in self._config_widgets:
+            widget.config(state=(normal_state if enabled else "disabled"))
+
+    def _on_mode_change(self):
+        if self.mode_var.get() == "mouse":
+            self.keyboard_frame.grid_remove()
+            self.mouse_frame.grid()
+        else:
+            self.mouse_frame.grid_remove()
+            self.keyboard_frame.grid()
+        self._on_pos_mode_change()
+
+    def _on_pos_mode_change(self):
+        if self.pos_mode_var.get() == "fixed":
+            self.pos_frame.grid()
+        else:
+            self.pos_frame.grid_remove()
+
+    # ---------------- 热键 ----------------
+    def _start_hotkey_listener(self):
+        try:
+            self.hotkey = keyboard.GlobalHotKeys({self.hotkey_str: self._on_hotkey})
+            self.hotkey.start()
+        except Exception:
+            self.hotkey = None  # 热键不可用（如无权限）时仍可用按钮
+
+    def _on_hotkey(self):
+        # 运行在 Listener 线程，只入队，不碰 GUI
+        self.ui_queue.put(("toggle",))
+
+    # ---------------- 热键设置（界面内修改） ----------------
+    def set_hotkey(self):
+        # 捕获期间临时停用现有热键，避免旧热键在捕获时误触发
+        if self.hotkey is not None:
+            try:
+                self.hotkey.stop()
+            except Exception:
+                pass
+            self.hotkey = None
+        self.hotkey_btn.config(state="disabled", text="请按下新热键…")
+        try:
+            self._capture_listener = keyboard.Listener(on_press=self._on_capture_press)
+            self._capture_listener.start()
+        except Exception:
+            self.hotkey_btn.config(state="normal", text="设置热键")
+            self._start_hotkey_listener()
+            messagebox.showerror("错误", "无法监听按键，可能缺少权限")
+
+    def _on_capture_press(self, key):
+        # 运行在捕获 Listener 线程
+        hotkey_str = self._key_to_hotkey(key)
+        if hotkey_str is None:
+            self.ui_queue.put(("capture_invalid",))
+            return True  # 继续捕获
+        self.ui_queue.put(("hotkey_changed", hotkey_str))
+        return False  # 停止捕获
+
+    @staticmethod
+    def _key_to_hotkey(key):
+        if isinstance(key, keyboard.Key):
+            if key.name in MODIFIER_KEYS:
+                return None
+            return "<" + key.name + ">"
+        if isinstance(key, keyboard.KeyCode):
+            return key.char.lower() if key.char else None
+        return None
+
+    def _apply_hotkey(self, hotkey_str):
+        self.hotkey_str = hotkey_str
+        if self.hotkey is not None:
+            try:
+                self.hotkey.stop()
+            except Exception:
+                pass
+        self._start_hotkey_listener()
+        self.hotkey_var.set(self._hotkey_display(hotkey_str))
+        self.hotkey_btn.config(state="normal", text="设置热键")
+        self._update_button_text()
+
+    def _on_capture_invalid(self):
+        # 捕获到修饰键，提示后继续捕获
+        messagebox.showinfo("提示",
+                            "请按普通按键（字母/数字/F键/空格等），"
+                            "Ctrl / Alt / Shift / Win 不能单独作热键")
+
+    @staticmethod
+    def _hotkey_display(s):
+        s = s.strip()
+        if s.startswith("<") and s.endswith(">"):
+            s = s[1:-1]
+        return s.upper()
+
+    # ---------------- 主线程队列 ----------------
+    def _drain_queue(self):
+        try:
+            while True:
+                msg = self.ui_queue.get_nowait()
+                kind = msg[0]
+                if kind == "toggle":
+                    self.toggle()
+                elif kind == "worker_done":
+                    self._on_worker_done()
+                elif kind == "error":
+                    messagebox.showerror("连点出错", msg[1])
+                elif kind == "hotkey_changed":
+                    self._apply_hotkey(msg[1])
+                elif kind == "capture_invalid":
+                    self._on_capture_invalid()
+        except queue.Empty:
+            pass
+        self.root.after(UI_QUEUE_POLL_MS, self._drain_queue)
+
+    # ---------------- 启停 ----------------
+    def toggle(self):
+        if self.running:
+            self.stop_clicking()
+        else:
+            self.start_clicking()
+
+    def start_clicking(self):
+        if self.running:
+            return
+        cfg = self._read_config()
+        if cfg is None:
+            return
+        self.stop_event.clear()
+        self.running = True
+        self._set_running_ui()
+        self.worker = threading.Thread(target=self._click_loop, args=(cfg,), daemon=True)
+        self.worker.start()
+
+    def stop_clicking(self):
+        self.stop_event.set()
+
+    def _on_worker_done(self):
+        self.running = False
+        self._set_stopped_ui()
+
+    def _set_running_ui(self):
+        self.status_var.set("运行中")
+        self.status_label.config(foreground="green")
+        self._update_button_text()
+        self._set_config_enabled(False)
+
+    def _set_stopped_ui(self):
+        self.status_var.set("已停止")
+        self.status_label.config(foreground="gray")
+        self._update_button_text()
+        self._set_config_enabled(True)
+
+    def _update_button_text(self):
+        label = "停止" if self.running else "启动"
+        self.btn_start_stop.config(text=f"{label} ({self._hotkey_display(self.hotkey_str)})")
+
+    # ---------------- 连点循环（后台线程） ----------------
+    def _click_loop(self, cfg):
+        try:
+            while not self.stop_event.is_set():
+                self._do_click(cfg)
+                if self._interruptible_sleep(cfg.interval_s, self.stop_event):
+                    break
+        except Exception as exc:
+            self.ui_queue.put(("error", str(exc)))
+        finally:
+            self.ui_queue.put(("worker_done",))
+
+    def _do_click(self, cfg):
+        if cfg.mode == "mouse":
+            if cfg.pos_mode == "fixed":
+                self.mouse_ctl.position = (cfg.x, cfg.y)
+            self.mouse_ctl.click(cfg.mouse_btn, 1)
+        else:
+            self.key_ctl.tap(self._resolve_key(cfg.key))
+
+    @staticmethod
+    def _interruptible_sleep(interval_s, stop_event, poll=POLL_SLEEP_S):
+        """高精度且可中断的延时。返回 True 表示被提前中断，False 表示睡满。"""
+        deadline = time.perf_counter() + interval_s
+        while not stop_event.is_set():
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                return False
+            if remaining <= 0.001:  # 最后 1ms busy-wait 保证精度
+                while time.perf_counter() < deadline and not stop_event.is_set():
+                    pass
+                return stop_event.is_set()
+            time.sleep(min(remaining, poll))
+        return True
+
+    def _resolve_key(self, name):
+        name = name.strip().lower()
+        if len(name) == 1:
+            return name
+        try:
+            return getattr(keyboard.Key, name)
+        except AttributeError:
+            raise ValueError(f"无法识别的按键: {name}")
+
+    # ---------------- 抓取坐标 ----------------
+    def grab_position(self):
+        self.grab_btn.config(state="disabled")
+        self._countdown(3)
+
+    def _countdown(self, n):
+        if n <= 0:
+            x, y = self.mouse_ctl.position
+            self.entry_x.delete(0, "end")
+            self.entry_x.insert(0, str(x))
+            self.entry_y.delete(0, "end")
+            self.entry_y.insert(0, str(y))
+            self.grab_btn.config(state="normal", text="抓取当前位置(3秒)")
+            return
+        self.grab_btn.config(text=f"{n} 秒后记录...")
+        self.root.after(1000, self._countdown, n - 1)
+
+    # ---------------- 配置读取 ----------------
+    def _read_config(self):
+        mode = self.mode_var.get()
+
+        try:
+            interval_ms = float(self.interval_var.get())
+        except ValueError:
+            messagebox.showerror("参数错误", "间隔时间必须是数字（毫秒）")
+            return None
+        if interval_ms < 1:
+            messagebox.showerror("参数错误", "间隔时间不能小于 1 毫秒")
+            return None
+        interval_s = interval_ms / 1000.0
+
+        if mode == "mouse":
+            pos_mode = self.pos_mode_var.get()
+            x = y = 0
+            if pos_mode == "fixed":
+                try:
+                    x = int(self.entry_x.get())
+                    y = int(self.entry_y.get())
+                except ValueError:
+                    messagebox.showerror("参数错误", "固定坐标 X / Y 必须是整数")
+                    return None
+            mouse_btn = MOUSE_BUTTONS.get(self.mouse_btn_var.get(), mouse.Button.left)
+            return ClickConfig(mode="mouse", pos_mode=pos_mode, x=x, y=y,
+                               key="", interval_s=interval_s, mouse_btn=mouse_btn)
+        else:
+            key_name = self.key_var.get().strip()
+            if not key_name:
+                messagebox.showerror("参数错误", "请填写要连点的按键")
+                return None
+            try:
+                self._resolve_key(key_name)
+            except ValueError as exc:
+                messagebox.showerror("参数错误", str(exc))
+                return None
+            return ClickConfig(mode="keyboard", pos_mode="", x=0, y=0,
+                               key=key_name, interval_s=interval_s)
+
+    # ---------------- 退出 ----------------
+    def _on_close(self):
+        try:
+            self.stop_event.set()
+            if self.hotkey is not None:
+                self.hotkey.stop()
+            if self._capture_listener is not None and self._capture_listener.is_alive():
+                self._capture_listener.stop()
+        finally:
+            self.root.destroy()
+
+
+def _install_excepthook():
+    def hook(exc_type, exc_value, tb):
+        import traceback
+        text = "".join(traceback.format_exception(exc_type, exc_value, tb))
+        try:
+            with open("autoclicker_error.log", "a", encoding="utf-8") as f:
+                f.write(text + "\n")
+        except Exception:
+            pass
+        try:
+            messagebox.showerror("程序出错", text[-2000:])
+        except Exception:
+            pass
+    sys.excepthook = hook
+
+
+def main():
+    enable_dpi_awareness()
+    _install_excepthook()
+    root = tk.Tk()
+    AutoClicker(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

@@ -10,6 +10,7 @@
 """
 
 import ctypes
+import os
 import queue
 import sys
 import threading
@@ -54,6 +55,33 @@ KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_SCANCODE = 0x0008
 INPUT_KEYBOARD = 1
 MAPVK_VK_TO_VSC_EX = 4
+
+# Interception 驱动按键状态（与 interception.h 的 InterceptionKeyState 一致）
+ICE_KEY_DOWN = 0x00
+ICE_KEY_UP = 0x01
+ICE_KEY_E0 = 0x02
+ICE_KEY_E1 = 0x04
+
+
+def _key_to_vsc(key, user32):
+    """把 key（单字符 str 或 pynput Key 枚举）解析为完整扫描码；扩展键高字节为 0xE0/0xE1。"""
+    if isinstance(key, str):
+        res = user32.VkKeyScanW(key)
+        if res == -1:
+            raise ValueError(f"无法在键盘布局中找到按键: {key}")
+        vk = res & 0xFF
+    else:
+        kc = key.value  # pynput KeyCode
+        vk = kc.vk or 0
+        if not vk:
+            char = getattr(kc, "char", None)
+            if not char:
+                raise ValueError(f"无法解析按键: {key}")
+            res = user32.VkKeyScanW(char)
+            if res == -1:
+                raise ValueError(f"无法在键盘布局中找到按键: {char}")
+            vk = res & 0xFF
+    return user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) & 0xFFFF
 
 
 class ScanKeySender:
@@ -115,27 +143,11 @@ class ScanKeySender:
 
     def _vk_scan_flags(self, key):
         """返回 (扫描码, 基础 flags)。key 为单字符 str 或 pynput Key 枚举。"""
-        ext = False
-        if isinstance(key, str):
-            res = self._user32.VkKeyScanW(key)
-            if res == -1:
-                raise ValueError(f"无法在键盘布局中找到按键: {key}")
-            vk = res & 0xFF
-        else:
-            kc = key.value  # pynput KeyCode
-            vk = kc.vk or 0
-            ext = bool((getattr(kc, "_flags", 0) or 0) & KEYEVENTF_EXTENDEDKEY)
-            if not vk:
-                char = getattr(kc, "char", None)
-                if not char:
-                    raise ValueError(f"无法解析按键: {key}")
-                res = self._user32.VkKeyScanW(char)
-                if res == -1:
-                    raise ValueError(f"无法在键盘布局中找到按键: {char}")
-                vk = res & 0xFF
-        vsc = self._user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)
-        if isinstance(vsc, int) and (vsc >> 8) in (0xE0, 0xE1):
-            ext = True
+        vsc = _key_to_vsc(key, self._user32)
+        ext = (vsc >> 8) in (0xE0, 0xE1)
+        if not isinstance(key, str):
+            ext = ext or bool(
+                (getattr(key.value, "_flags", 0) or 0) & KEYEVENTF_EXTENDEDKEY)
         scan = vsc & 0xFF
         flags = KEYEVENTF_SCANCODE | (KEYEVENTF_EXTENDEDKEY if ext else 0)
         return scan, flags
@@ -168,6 +180,106 @@ def _create_key_sender():
         return None
 
 
+class InterceptionKeySender:
+    """Interception 内核驱动按键发送器（驱动级注入）。
+
+    剑网3 等游戏会过滤用户态 SendInput 注入（带注入标记），只有驱动级注入
+    （写入内核输入流、无注入标记）才会被当作真实按键。需要先安装 Interception 驱动
+    （install-interception.exe /install 并重启），且本程序以管理员运行。
+    """
+
+    KEYBOARD_DEVICE = 1  # INTERCEPTION_KEYBOARD(0) = 1
+
+    def __init__(self, dll_path):
+        from ctypes import wintypes
+
+        class KEY_STROKE(ctypes.Structure):
+            # InterceptionKeyStroke 8 字节，填充到 InterceptionStroke 大小 16 字节
+            _fields_ = [
+                ("code", wintypes.USHORT),
+                ("state", wintypes.USHORT),
+                ("information", wintypes.UINT),
+                ("_pad", wintypes.UINT * 2),
+            ]
+
+        self._STROKE = KEY_STROKE
+        self._dll = ctypes.WinDLL(dll_path)
+        self._dll.interception_create_context.restype = ctypes.c_void_p
+        self._dll.interception_create_context.argtypes = []
+        self._dll.interception_destroy_context.argtypes = [ctypes.c_void_p]
+        self._dll.interception_destroy_context.restype = None
+        self._dll.interception_send.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(KEY_STROKE), ctypes.c_uint]
+        self._dll.interception_send.restype = ctypes.c_int
+
+        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+        self._user32.MapVirtualKeyW.restype = wintypes.UINT
+        self._user32.VkKeyScanW.argtypes = [wintypes.WCHAR]
+        self._user32.VkKeyScanW.restype = ctypes.c_short
+
+        ctx = self._dll.interception_create_context()
+        if not ctx:
+            raise OSError("无法创建 Interception 上下文（驱动未安装或未运行）")
+        self._ctx = ctx
+
+    def close(self):
+        if getattr(self, "_ctx", None):
+            try:
+                self._dll.interception_destroy_context(self._ctx)
+            except Exception:
+                pass
+            self._ctx = None
+
+    def _send(self, key, up):
+        vsc = _key_to_vsc(key, self._user32)
+        state = ICE_KEY_UP if up else ICE_KEY_DOWN
+        high = vsc >> 8
+        if high == 0xE0:
+            state |= ICE_KEY_E0
+        elif high == 0xE1:
+            state |= ICE_KEY_E1
+        stroke = self._STROKE(code=vsc & 0xFF, state=state, information=0)
+        sent = self._dll.interception_send(
+            self._ctx, self.KEYBOARD_DEVICE, ctypes.byref(stroke), 1)
+        if sent != 1:
+            raise OSError(f"Interception 发送失败（返回 {sent}）")
+
+    def press(self, key):
+        self._send(key, up=False)
+
+    def release(self, key):
+        self._send(key, up=True)
+
+
+def _find_interception_dll():
+    candidates = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(os.path.join(meipass, "interception.dll"))
+        candidates.append(os.path.join(os.path.dirname(sys.executable), "interception.dll"))
+    else:
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "interception.dll"))
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _create_interception_sender():
+    """加载 interception.dll 并创建上下文；dll 缺失或驱动未安装时返回 None。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        dll_path = _find_interception_dll()
+        if dll_path is None:
+            return None
+        return InterceptionKeySender(dll_path)
+    except Exception:
+        return None
+
+
 @dataclass
 class ClickConfig:
     mode: str            # 'mouse' | 'keyboard'
@@ -178,6 +290,7 @@ class ClickConfig:
     interval_s: float
     mouse_btn: object = mouse.Button.left
     hold_s: float = 0.0  # 仅键盘模式：按下后保持多久再抬起（秒）
+    driver_mode: bool = False  # 仅键盘模式：是否用 Interception 驱动级注入
 
 
 def enable_dpi_awareness():
@@ -207,6 +320,7 @@ class AutoClicker:
         self.mouse_ctl = mouse.Controller()
         self.key_ctl = keyboard.Controller()
         self.key_sender = _create_key_sender()  # Windows: 扫描码发送（兼容 DirectInput 游戏）
+        self.ice_sender = _create_interception_sender()  # Windows: Interception 驱动级注入
 
         self._config_widgets = []
 
@@ -289,6 +403,19 @@ class AutoClicker:
         self.entry_hold = ttk.Entry(self.keyboard_frame, textvariable=self.hold_var, width=8)
         self.entry_hold.grid(row=1, column=1, padx=4, pady=(6, 0), sticky="w")
         self._add_config(self.entry_hold)
+
+        # 驱动级注入（游戏用）：剑网3 等游戏会过滤用户态发送的按键，需走 Interception 驱动
+        self.driver_var = tk.BooleanVar(value=self.ice_sender is not None)
+        self.chk_driver = ttk.Checkbutton(
+            self.keyboard_frame, text="驱动级注入（游戏用）", variable=self.driver_var)
+        self.chk_driver.grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        if self.ice_sender is None:
+            self.chk_driver.config(state="disabled")
+        self._add_config(self.chk_driver)
+        if self.ice_sender is None:
+            ttk.Label(self.keyboard_frame,
+                      text="未检测到 Interception 驱动，需先安装（见 README）",
+                      foreground="gray").grid(row=3, column=0, columnspan=2, sticky="w")
 
         # —— 间隔 ——
         interval_frame = ttk.Frame(frame)
@@ -481,6 +608,8 @@ class AutoClicker:
         self.status_label.config(foreground="gray")
         self._update_button_text()
         self._set_config_enabled(True)
+        if self.ice_sender is None:
+            self.chk_driver.config(state="disabled")
 
     def _update_button_text(self):
         label = "停止" if self.running else "启动"
@@ -508,7 +637,12 @@ class AutoClicker:
             self.mouse_ctl.click(cfg.mouse_btn, 1)
         else:
             key = self._resolve_key(cfg.key)
-            sender = self.key_sender if self.key_sender is not None else self.key_ctl
+            if cfg.driver_mode and self.ice_sender is not None:
+                sender = self.ice_sender
+            elif self.key_sender is not None:
+                sender = self.key_sender
+            else:
+                sender = self.key_ctl
             sender.press(key)
             try:
                 if cfg.hold_s > 0:
@@ -602,9 +736,16 @@ class AutoClicker:
             if hold_ms < 0:
                 messagebox.showerror("参数错误", "按住时长不能为负数")
                 return None
+            driver_mode = bool(self.driver_var.get())
+            if driver_mode and self.ice_sender is None:
+                messagebox.showerror(
+                    "驱动未安装",
+                    "未检测到 Interception 驱动。请先以管理员身份运行 "
+                    "install-interception.exe /install 并重启电脑（详见 README）。")
+                return None
             return ClickConfig(mode="keyboard", pos_mode="", x=0, y=0,
                                key=key_name, interval_s=interval_s,
-                               hold_s=hold_ms / 1000.0)
+                               hold_s=hold_ms / 1000.0, driver_mode=driver_mode)
 
     # ---------------- 退出 ----------------
     def _on_close(self):
@@ -614,6 +755,8 @@ class AutoClicker:
                 self.hotkey.stop()
             if self._capture_listener is not None and self._capture_listener.is_alive():
                 self._capture_listener.stop()
+            if self.ice_sender is not None:
+                self.ice_sender.close()
         finally:
             self.root.destroy()
 

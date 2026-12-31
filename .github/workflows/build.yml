@@ -28,22 +28,39 @@ jobs:
           pip install pyinstaller
           pip install -r requirements.txt
 
+      - name: Download Interception driver
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/oblitum/Interception/releases/download/v1.0.1/Interception.zip" -OutFile interception.zip
+          Expand-Archive -Path interception.zip -DestinationPath interception -Force
+          $dll = Get-ChildItem -Path interception -Recurse -Filter interception.dll | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+          $inst = Get-ChildItem -Path interception -Recurse -Filter 'install-interception.exe' | Select-Object -First 1
+          if (-not $dll -or -not $inst) { throw 'Interception files not found in archive' }
+          Copy-Item $dll.FullName interception.dll
+          Copy-Item $inst.FullName install-interception.exe
+          Write-Host "DLL:" $dll.FullName
+          Write-Host "Installer:" $inst.FullName
+
       - name: Build with PyInstaller
         shell: pwsh
         run: |
-          pyinstaller --noconfirm --clean --onefile --windowed --uac-admin --name AutoClicker --collect-all pynput --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 --hidden-import pynput._util.win32 auto_clicker.py
+          pyinstaller --noconfirm --clean --onefile --windowed --uac-admin --name AutoClicker --collect-all pynput --add-binary "interception.dll;." --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 --hidden-import pynput._util.win32 auto_clicker.py
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: AutoClicker-Windows
-          path: dist/AutoClicker.exe
+          path: |
+            dist/AutoClicker.exe
+            install-interception.exe
           if-no-files-found: error
 
       - name: Create Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/AutoClicker.exe
+          files: |
+            dist/AutoClicker.exe
+            install-interception.exe
           generate_release_notes: true
           fail_on_unmatched_files: true
